@@ -74,7 +74,12 @@ jobs:
           git push
       - name: Deploy to AUR
         if: steps.check.outputs.update == 'true' || github.event_name == 'workflow_dispatch'
-        uses: KSXGitHub/github-actions-deploy-aur@v4.1.3
+        # Local vendored copy of KSXGitHub/github-actions-deploy-aur@v4.1.3.
+        # It is identical except that its Dockerfile pulls the official Arch
+        # base image from ghcr.io instead of Docker Hub. Docker Hub returned
+        # 429 "too many failed login attempts" for anonymous pulls from the
+        # shared GitHub runner IP, failing a deploy before any AUR work ran.
+        uses: ./.github/actions/deploy-aur
         with:
           pkgname: optiscaler-client-bin
           pkgbuild: ./PKGBUILD
