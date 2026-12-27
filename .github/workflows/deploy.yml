@@ -29,7 +29,7 @@ jobs:
       content_changed: ${{ steps.decide.outputs.content_changed }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Gather upstream and AUR state
         id: state
@@ -205,7 +205,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Bump PKGBUILD version
         env:

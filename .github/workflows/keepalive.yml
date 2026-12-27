@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # GitHub disables scheduled workflows after 60 days without repository
       # activity. Commit a timestamp every ~30 quiet days instead of relying
