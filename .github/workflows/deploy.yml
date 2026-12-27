@@ -1,84 +1,246 @@
 name: Deploy to AUR
+
 on:
   schedule:
     - cron: '0 */6 * * *'
   workflow_dispatch:
+
 permissions:
   contents: write   # needed to commit the version bump back to this repo
+
 concurrency:
   group: deploy-to-aur
   cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: Optiscaler-Client/Optiscaler-Client
+  AUR_PKG: optiscaler-client-bin
+
 jobs:
+  # Cheap check job: no Docker involved. It compares upstream release assets
+  # and the local packaging inputs against the published AUR PKGBUILD.
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      latest: ${{ steps.state.outputs.latest }}
+      new_pkgrel: ${{ steps.decide.outputs.new_pkgrel }}
+      deploy: ${{ steps.decide.outputs.deploy }}
+      version_changed: ${{ steps.decide.outputs.version_changed }}
+      content_changed: ${{ steps.decide.outputs.content_changed }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Gather upstream and AUR state
+        id: state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          JSON=$(curl -sfL -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest")
+          RAW_TAG=$(jq -r '.tag_name // empty' <<< "${JSON}")
+          if [[ -z "${RAW_TAG}" ]]; then
+            echo "Could not fetch the latest release tag." >&2
+            exit 1
+          fi
+
+          # The PKGBUILD builds both its download URLs from
+          # OptiscalerClient-<pkgver>, so reject any tag that does not follow
+          # that exact shape instead of silently building broken URLs.
+          if [[ ! "${RAW_TAG}" =~ ^OptiscalerClient-([0-9][0-9A-Za-z.+_~]*)$ ]]; then
+            echo "Unsupported release tag '${RAW_TAG}' (expected OptiscalerClient-<version>)." >&2
+            exit 1
+          fi
+          LATEST="${BASH_REMATCH[1]}"
+
+          asset="OptiscalerClient-${LATEST}-linux-x64.zip"
+          if ! jq -e --arg n "${asset}" \
+            '.assets[]? | select(.name == $n)' >/dev/null <<< "${JSON}"; then
+            echo "Release asset ${asset} was not found." >&2
+            exit 1
+          fi
+
+          # Prefer the digest GitHub reports for the asset; fall back to
+          # downloading it when the API response has no digest.
+          digest=$(jq -r --arg n "${asset}" \
+            '.assets[]? | select(.name == $n) | .digest // empty' <<< "${JSON}")
+          if [[ -n "${digest}" ]]; then
+            upstream_zip_sha="${digest#sha256:}"
+          else
+            curl -fsSL --retry 3 -o "${RUNNER_TEMP}/${asset}" \
+              "https://github.com/${UPSTREAM_REPO}/releases/download/${RAW_TAG}/${asset}"
+            upstream_zip_sha=$(sha256sum "${RUNNER_TEMP}/${asset}" | awk '{print $1}')
+            rm -f "${RUNNER_TEMP}/${asset}"
+          fi
+
+          curl -fsSL --retry 3 -o "${RUNNER_TEMP}/icon.png" \
+            "https://raw.githubusercontent.com/${UPSTREAM_REPO}/${RAW_TAG}/assets/icon.png"
+          curl -fsSL --retry 3 -o "${RUNNER_TEMP}/upstream-LICENSE" \
+            "https://raw.githubusercontent.com/${UPSTREAM_REPO}/${RAW_TAG}/LICENSE"
+          upstream_icon_sha=$(sha256sum "${RUNNER_TEMP}/icon.png" | awk '{print $1}')
+          upstream_license_sha=$(sha256sum "${RUNNER_TEMP}/upstream-LICENSE" | awk '{print $1}')
+          desktop_sha=$(sha256sum optiscaler-client.desktop | awk '{print $1}')
+
+          # The AUR copy is the source of truth for what users currently get.
+          rm -rf "${RUNNER_TEMP}/aur-state"
+          git clone -q --depth 1 "https://aur.archlinux.org/${AUR_PKG}.git" \
+            "${RUNNER_TEMP}/aur-state"
+          aur_pkgbuild="${RUNNER_TEMP}/aur-state/PKGBUILD"
+          aur_version=$(sed -n 's/^pkgver=//p' "${aur_pkgbuild}" | head -n1)
+          aur_pkgrel=$(sed -n 's/^pkgrel=//p' "${aur_pkgbuild}" | head -n1)
+          mapfile -t aur_sums < <(awk '/^sha256sums=\(/{f=1} f{print} f&&/\)/{exit}' \
+            "${aur_pkgbuild}" | grep -oE "'[^']*'" | tr -d "'")
+
+          # Older AUR revisions had 3 sources (no LICENSE). Require the first
+          # three and leave the fourth empty so its absence counts as drift.
+          if [[ -z "${aur_version}" || -z "${aur_pkgrel}" || ${#aur_sums[@]} -lt 3 ]]; then
+            echo "Could not read ${AUR_PKG} state from the AUR." >&2
+            exit 1
+          fi
+
+          {
+            echo "latest=${LATEST}"
+            echo "upstream_zip_sha=${upstream_zip_sha}"
+            echo "upstream_icon_sha=${upstream_icon_sha}"
+            echo "upstream_license_sha=${upstream_license_sha}"
+            echo "desktop_sha=${desktop_sha}"
+            echo "aur_version=${aur_version}"
+            echo "aur_pkgrel=${aur_pkgrel}"
+            echo "aur_zip_sha=${aur_sums[0]}"
+            echo "aur_icon_sha=${aur_sums[1]}"
+            echo "aur_desktop_sha=${aur_sums[2]}"
+            echo "aur_license_sha=${aur_sums[3]:-}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Upstream: ${RAW_TAG} (${LATEST})"
+          echo "AUR:      ${aur_version}-${aur_pkgrel}"
+
+      - name: Decide whether a deploy is needed
+        id: decide
+        env:
+          LATEST: ${{ steps.state.outputs.latest }}
+          UPSTREAM_ZIP_SHA: ${{ steps.state.outputs.upstream_zip_sha }}
+          UPSTREAM_ICON_SHA: ${{ steps.state.outputs.upstream_icon_sha }}
+          UPSTREAM_LICENSE_SHA: ${{ steps.state.outputs.upstream_license_sha }}
+          DESKTOP_SHA: ${{ steps.state.outputs.desktop_sha }}
+          AUR_VERSION: ${{ steps.state.outputs.aur_version }}
+          AUR_PKGREL: ${{ steps.state.outputs.aur_pkgrel }}
+          AUR_ZIP_SHA: ${{ steps.state.outputs.aur_zip_sha }}
+          AUR_ICON_SHA: ${{ steps.state.outputs.aur_icon_sha }}
+          AUR_DESKTOP_SHA: ${{ steps.state.outputs.aur_desktop_sha }}
+          AUR_LICENSE_SHA: ${{ steps.state.outputs.aur_license_sha }}
+        run: |
+          set -euo pipefail
+
+          aur_pkgbuild="${RUNNER_TEMP}/aur-state/PKGBUILD"
+
+          normalize_pkgbuild() {
+            awk '
+              /^pkgver=/ { print "pkgver=NORMALIZED"; next }
+              /^pkgrel=/ { print "pkgrel=NORMALIZED"; next }
+              /^sha256sums=\(/ {
+                print "sha256sums=(NORMALIZED)"
+                if ($0 ~ /\)/) in_sums=0; else in_sums=1
+                next
+              }
+              in_sums { if ($0 ~ /\)/) in_sums=0; next }
+              { print }
+            ' "$1"
+          }
+
+          packaging_changed=false
+          if ! diff -q <(normalize_pkgbuild PKGBUILD) \
+                       <(normalize_pkgbuild "${aur_pkgbuild}") >/dev/null; then
+            packaging_changed=true
+          fi
+
+          version_changed=false
+          content_changed=false
+          deploy=false
+          new_pkgrel="${AUR_PKGREL}"
+
+          if [[ "${AUR_VERSION}" != "${LATEST}" ]]; then
+            if [[ "$(printf '%s\n%s\n' "${AUR_VERSION}" "${LATEST}" | sort -V | tail -n1)" == "${LATEST}" ]]; then
+              version_changed=true
+              deploy=true
+              new_pkgrel=1
+            else
+              echo "AUR ${AUR_VERSION} is newer than upstream ${LATEST}; not downgrading."
+            fi
+          elif [[ "${AUR_ZIP_SHA}" != "${UPSTREAM_ZIP_SHA}" ]] \
+            || [[ "${AUR_ICON_SHA}" != "${UPSTREAM_ICON_SHA}" ]] \
+            || [[ "${AUR_DESKTOP_SHA}" != "${DESKTOP_SHA}" ]] \
+            || [[ "${AUR_LICENSE_SHA}" != "${UPSTREAM_LICENSE_SHA}" ]]; then
+            content_changed=true
+            deploy=true
+            new_pkgrel=$((AUR_PKGREL + 1))
+            echo "Same pkgver but source checksums changed; bumping pkgrel."
+          elif [[ "${packaging_changed}" == "true" ]]; then
+            content_changed=true
+            deploy=true
+            new_pkgrel=$((AUR_PKGREL + 1))
+            echo "Same pkgver but the packaging files changed; bumping pkgrel."
+          fi
+
+          # A manual dispatch is an explicit "deploy what is here now".
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            deploy=true
+          fi
+
+          {
+            echo "version_changed=${version_changed}"
+            echo "content_changed=${content_changed}"
+            echo "packaging_changed=${packaging_changed}"
+            echo "new_pkgrel=${new_pkgrel}"
+            echo "deploy=${deploy}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "version_changed=${version_changed} content_changed=${content_changed} packaging_changed=${packaging_changed} new_pkgrel=${new_pkgrel} deploy=${deploy}"
+
   deploy:
+    needs: check
+    if: needs.check.outputs.deploy == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-      - name: Get latest version
-        id: latest
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -e
-          set -o pipefail
-          # Repo moved from Agustinm28/OptiScaler-Client to the
-          # Optiscaler-Client org -- pointing at the new canonical path
-          # directly instead of relying on GitHub's redirect.
-          JSON=$(curl -sfL \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            https://api.github.com/repos/Optiscaler-Client/Optiscaler-Client/releases/latest)
-          RAW_TAG=$(echo "$JSON" | jq -r '.tag_name')
-          if [ -z "$RAW_TAG" ] || [ "$RAW_TAG" = "null" ]; then
-            echo "Could not fetch latest release tag. API response was:" >&2
-            echo "$JSON" >&2
-            exit 1
-          fi
-          VERSION=$(echo "$RAW_TAG" | grep -oE '[0-9]+(\.[0-9]+)*')
-          if [ -z "$VERSION" ]; then
-            echo "Could not extract a version number from tag: $RAW_TAG" >&2
-            exit 1
-          fi
-          echo "latest=$VERSION" >> "$GITHUB_OUTPUT"
-      - name: Detect version mismatch
-        id: check
-        run: |
-          set -e
-          CURRENT=$(grep -Po '^pkgver=\K.*' PKGBUILD)
-          LATEST="${{ steps.latest.outputs.latest }}"
-          echo "current=$CURRENT"
-          echo "latest=$LATEST"
-          if [ "$CURRENT" = "$LATEST" ]; then
-            echo "update=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "update=true" >> "$GITHUB_OUTPUT"
-          fi
+
       - name: Bump PKGBUILD version
-        if: steps.check.outputs.update == 'true'
+        env:
+          LATEST: ${{ needs.check.outputs.latest }}
+          PKGREL: ${{ needs.check.outputs.new_pkgrel }}
         run: |
-          set -e
-          sed -i "s/^pkgver=.*/pkgver=${{ steps.latest.outputs.latest }}/" PKGBUILD
-          sed -i "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
-      # This is the missing piece that caused the "always pushes" loop:
-      # without committing the bump back to THIS repo, next run's
-      # "Detect version mismatch" step keeps comparing against the old
-      # pkgver forever and update is permanently stuck on true.
+          set -euo pipefail
+          sed -i "s/^pkgver=.*/pkgver=${LATEST}/" PKGBUILD
+          sed -i "s/^pkgrel=.*/pkgrel=${PKGREL}/" PKGBUILD
+
+      # Committing the bump back to this repo keeps it in sync for humans. The
+      # next run reads the AUR, not this PKGBUILD, so a failed AUR push below
+      # still retries on the following schedule.
       - name: Commit version bump back to repo
-        if: steps.check.outputs.update == 'true'
+        env:
+          LATEST: ${{ needs.check.outputs.latest }}
+          PKGREL: ${{ needs.check.outputs.new_pkgrel }}
         run: |
-          set -e
+          set -euo pipefail
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add PKGBUILD
-          git commit -m "Bump pkgver to ${{ steps.latest.outputs.latest }}"
-          git pull --rebase origin main
-          git push
+          if git diff --staged --quiet; then
+            echo "No PKGBUILD changes to commit."
+          else
+            git commit -m "Update PKGBUILD (pkgver ${LATEST}, pkgrel ${PKGREL})"
+            git fetch origin main
+            git rebase FETCH_HEAD
+            git push origin HEAD:main
+          fi
+
       - name: Deploy to AUR
-        if: steps.check.outputs.update == 'true' || github.event_name == 'workflow_dispatch'
         # Local vendored copy of KSXGitHub/github-actions-deploy-aur@v4.1.3.
-        # It is identical except that its Dockerfile pulls the official Arch
-        # base image from ghcr.io instead of Docker Hub. Docker Hub returned
-        # 429 "too many failed login attempts" for anonymous pulls from the
-        # shared GitHub runner IP, failing a deploy before any AUR work ran.
+        # Its Dockerfile pulls the official Arch base image from ghcr.io
+        # instead of Docker Hub (Docker Hub 429s broke deploys before).
         uses: ./.github/actions/deploy-aur
         with:
           pkgname: optiscaler-client-bin
@@ -86,21 +248,12 @@ jobs:
           assets: |
             optiscaler-client.desktop
           updpkgsums: true
-          # updpkgsums downloads the sources (incl. the ~57MB zip) into the
-          # AUR repo's working tree to compute their hashes, and leaves them
-          # there. Because `assets` is set above, the action stages files
-          # with `git add --all` rather than adding PKGBUILD/.SRCINFO
-          # individually -- which sweeps those leftover downloads into the
-          # commit too. AUR's push hook rejects any blob over ~488KiB, which
-          # is exactly what happened. Delete them here, before the commit step.
-          #
-          # Filenames are now version-suffixed (optiscaler-client-${pkgver}.zip
-          # / .png) so AUR helpers never reuse a stale cached file from a
-          # previous pkgver -- that mismatch was exactly what caused the
-          # "sha256sums ... FAILED" report on the 1.0.5 -> 1.0.6 upgrade.
-          # Glob here so cleanup keeps matching regardless of pkgver.
+          # updpkgsums downloads the remote sources (~57MB zip, icon, LICENSE)
+          # into the AUR working tree. Because `assets` is set the action runs
+          # `git add --all`; remove the downloads first so they are not swept
+          # into the AUR commit (whose hook rejects blobs over ~488 KiB).
           post_process: |
-            rm -fv optiscaler-client-*.zip optiscaler-client-*.png
+            rm -fv optiscaler-client-*.zip optiscaler-client-*.png LICENSE
           ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
           commit_username: ${{ secrets.AUR_COMMIT_USERNAME }}
           commit_email: ${{ secrets.AUR_COMMIT_EMAIL }}

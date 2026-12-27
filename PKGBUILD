@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc="A modern manager for OptiScaler"
 arch=('x86_64')
 url="https://github.com/Optiscaler-Client/Optiscaler-Client"
-license=('GPL3')
+license=('GPL-3.0-only')
 depends=('fontconfig' 'libx11' 'libice' 'libsm')
 provides=('optiscaler-client')
 conflicts=('optiscaler-client')
@@ -14,6 +14,7 @@ source=(
   "optiscaler-client-${pkgver}.zip::https://github.com/Optiscaler-Client/Optiscaler-Client/releases/download/OptiscalerClient-${pkgver}/OptiscalerClient-${pkgver}-linux-x64.zip"
   "optiscaler-client-${pkgver}.png::https://raw.githubusercontent.com/Optiscaler-Client/Optiscaler-Client/OptiscalerClient-${pkgver}/assets/icon.png"
   "optiscaler-client.desktop"
+  "LICENSE::https://raw.githubusercontent.com/Optiscaler-Client/Optiscaler-Client/OptiscalerClient-${pkgver}/LICENSE"
 )
 # These are placeholders only. They are overwritten automatically every
 # deploy by `updpkgsums: true` in deploy.yml (KSXGitHub/github-actions-deploy-aur).
@@ -21,6 +22,7 @@ source=(
 # untouched, which is exactly the "skipped verification" behavior that got
 # flagged. Any non-SKIP placeholder works since it's always replaced.
 sha256sums=('PLACEHOLDER'
+            'PLACEHOLDER'
             'PLACEHOLDER'
             'PLACEHOLDER')
 
@@ -38,4 +40,5 @@ EOF
     "$pkgdir/usr/share/applications/optiscaler-client.desktop"
   install -Dm644 "optiscaler-client-${pkgver}.png" \
     "$pkgdir/usr/share/icons/hicolor/256x256/apps/optiscaler-client.png"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
